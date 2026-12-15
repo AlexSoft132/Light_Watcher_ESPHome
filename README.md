@@ -1,6 +1,8 @@
 # Light Watcher
 ### Телеграм бот на ESP32 для моніторингу електромережі
 
+> **Це форк із альтернативною реалізацією на ESPHome.** Оригінальний проєкт, схема та корпус належать Станіславу ([Stanislav-developer/Light_Watcher](https://github.com/Stanislav-developer/Light_Watcher), MIT). Прошивка для ESP32-C3 і ESP32-C6 на ESPHome лежить у папці [`ESPHome_Fleet`](ESPHome_Fleet/). Готові файли прошивки та покрокова інструкція (прошивання з браузера): **[light-watcher.pp.ua](https://light-watcher.pp.ua)**.
+
 <!-- 
 Keywords: ESP32, Telegram Bot, Power Monitoring, Ukraine, Blackout, DIY, Arduino, 
 IoT, Home Automation, Battery Backup, Light Monitoring, Електрика, Світло, 

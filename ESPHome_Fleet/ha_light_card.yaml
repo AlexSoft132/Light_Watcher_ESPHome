@@ -1,0 +1,76 @@
+# Картка "Світло" для дашборда Home Assistant (стиль Mushroom).
+# Як додати: дашборд -> Редагувати -> Додати картку -> Вручну -> вставте вміст нижче.
+#
+# Якщо ID сутностей у вас інші, змініть їх: Налаштування -> Пристрої та служби -> ESPHome -> Light Watcher.
+#   binary_sensor.light_watcher_mains_power     - світло є / немає
+#   sensor.light_watcher_outage_duration        - тривалість поточного відключення (с)
+#   sensor.light_watcher_outage_count           - к-сть відключень
+#   sensor.light_watcher_last_outage            - час останнього відключення
+#   sensor.light_watcher_last_restore           - час останнього відновлення
+
+type: vertical-stack
+cards:
+  - type: heading
+    heading: Світло
+    heading_style: title
+
+  # Основна індикація: зелена - світло є, червона - немає, сіра - немає зв'язку з платою
+  - type: custom:mushroom-template-card
+    entity: binary_sensor.light_watcher_mains_power
+    fill_container: true
+    primary: >-
+      {% if is_state(entity, 'on') %}Світло є
+      {% elif is_state(entity, 'off') %}Світла немає
+      {% else %}Немає зв'язку з Light Watcher{% endif %}
+    secondary: >-
+      {% if is_state(entity, 'on') %}
+        Відновлено: {{ states('sensor.light_watcher_last_restore') }}
+      {% elif is_state(entity, 'off') %}
+        {% set s = states('sensor.light_watcher_outage_duration') | int(0) %}
+        Вже {{ s // 3600 }} год {{ (s % 3600) // 60 }} хв
+      {% else %}
+        Ймовірно, немає живлення роутера
+      {% endif %}
+    icon: >-
+      {% if is_state(entity, 'on') %}mdi:flash
+      {% elif is_state(entity, 'off') %}mdi:flash-off
+      {% else %}mdi:help-circle-outline{% endif %}
+    icon_color: >-
+      {% if is_state(entity, 'on') %}green
+      {% elif is_state(entity, 'off') %}red
+      {% else %}grey{% endif %}
+    tap_action:
+      action: more-info
+
+  # Допоміжна статистика
+  - type: horizontal-stack
+    cards:
+      - type: custom:mushroom-template-card
+        entity: sensor.light_watcher_outage_count
+        fill_container: true
+        primary: Відключень
+        secondary: "{{ states(entity) | int(0) }}"
+        icon: mdi:counter
+        icon_color: orange
+      - type: custom:mushroom-template-card
+        entity: sensor.light_watcher_last_outage
+        fill_container: true
+        primary: Останнє відключення
+        secondary: "{{ states(entity) }}"
+        icon: mdi:clock-alert-outline
+        icon_color: blue
+
+# ---------------------------------------------------------------------------
+# ВАРІАНТ 2 (за потреби): компактна "пігулка" (chip) для рядка зверху секції,
+# як ті, що вже є у вас біля Boiler. Додайте у mushroom-chips-card:
+#
+# type: custom:mushroom-chips-card
+# chips:
+#   - type: template
+#     entity: binary_sensor.light_watcher_mains_power
+#     icon: >-
+#       {{ 'mdi:flash' if is_state(entity, 'on') else 'mdi:flash-off' }}
+#     icon_color: >-
+#       {{ 'green' if is_state(entity, 'on') else 'red' }}
+#     content: >-
+#       {{ 'Є світло' if is_state(entity, 'on') else 'Немає світла' }}

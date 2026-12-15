@@ -1,0 +1,1725 @@
+# Light Watcher для ESPHome (ESP32-C6): УНІВЕРСАЛЬНА прошивка для першого ввімкнення
+# --------------------------------------------------------------------------------------
+# Самодостатній файл: НЕ використовує ваш secrets.yaml, тому особисті паролі в прошивку не потраплять.
+# Усі значення нижче - заглушки. Після прошивання (web.esphome.io) плата одразу підніме точку доступу
+# "Light-Watcher-Setup" (пароль setup12345; без Wi-Fi клієнта, тож точка доступу стабільна); відкрийте http://192.168.4.1 і заповніть майстер налаштування
+# (Wi-Fi, Telegram, регіон, черга, логін/пароль, порт). Графік відключень за замовчуванням вимкнено.
+# API Home Assistant стартує без ключа: Home Assistant сам створить унікальний ключ при додаванні плати.
+# Файли поруч: light_watcher.h і light_watcher.js.
+
+# Light Watcher для ESPHome (ESP32-C3)
+# Моніторинг електромережі через АЦП + сповіщення в Telegram НАПРЯМУ з плати
+# (працює без Home Assistant) + сутності в Home Assistant через ESPHome API.
+#
+# Графік відключень береться з відкритих JSON на GitHub (outage-data-ua, OE_OUTAGE_DATA, gpv-voe-vinnytsia): регіон і чергу обирають на сторінці (шестерня).
+
+substitutions:
+  fleet_host: "api.light-watcher.pp.ua"   # сервер керування (реєстрація, статус, віддалені налаштування і оновлення); "off" - вимкнено
+  fleet_chip: "c6"                      # c3 / s3 / c6: яку прошивку брати при оновленні з сервера
+  fw_version: "2026.12.15"               # версія цієї збірки (її бачить сервер); змінюйте при кожному випуску
+  name: light-watcher
+  friendly_name: Light Watcher
+  board: esp32-c6-devkitc-1   # плата: esp32-c3-devkitm-1 (C3), esp32-s3-devkitc-1 (S3), esp32-c6-devkitc-1 (C6)
+  adc_pin: GPIO3              # Пін АЦП (ADC1), куди подається дільник напруги з мережі: C3 - GPIO0..4, S3 - GPIO1..10, C6 - GPIO0..6
+  power_threshold_v: "2.3"    # Поріг, В. Старий код: ADC >= 3000 з 4095 (~2.3 В). Підберіть за сенсором "Input Voltage"
+  on_delay: 3s                # Скільки напруга має триматись, щоб вважати світло "з'явилось"
+  off_delay: 5s               # Скільки напруги має не бути, щоб вважати світло "вимкнули" (захист від блимання)
+  outage_region: "off"        # за замовчуванням графік вимкнено; регіон і чергу обирає користувач на майстрі  # Код регіону зі сховища даних (див. LW_DATA_BASE у light_watcher.h): kyiv, kyiv-region, dnipro, odesa, lviv, ...
+  remind_before_min: "15"     # За скільки хвилин нагадувати про початок/кінець планового відключення
+  delete_after_min: "20"      # Через скільки хвилин видаляти нагадування з Telegram
+  daily_hour: "0"             # о котрій годині щодня надсилати актуальний графік на день (за замовчуванням 00:05)
+  daily_minute: "5"
+  outage_group: "GPV3.2"      # ВАША черга (група) у форматі GPV<N>.<M>, напр. черга 3.2 -> GPV3.2. ПЕРЕВІРТЕ!
+  tg_token: ""
+  tg_chat_id: ""
+  tg_group_id: ""
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  # name_add_mac_suffix: true   # для універсальної прошивки: унікальне ім'я кожної плати (light-watcher-a1b2c3.local)
+  includes:
+    - light_watcher.h
+  on_boot:
+    # Збережені налаштування зі сторінки (шестерня) застосовуємо ДО запуску веб-сервера
+    - priority: 210
+      then:
+        - lambda: |-
+            auto *wsb = web_server_base::global_web_server_base;
+            // Не налаштований пристрій відкриває сторінку на порту 80 (http://192.168.4.1 у режимі точки доступу)
+            bool configured = !id(cfg_tg_token).state.empty() && !id(cfg_tg_chat).state.empty();
+            int port = configured ? atoi(id(cfg_web_port).state.c_str()) : 80;
+            if (wsb != nullptr && lw_port_ok(port)) {
+              wsb->set_port((uint16_t) port);
+            }
+            // Логін/паролі зі збережених налаштувань застосовуємо лише якщо їх змінювали (інакше діють значення з заглушок у цьому файлі)
+            if (id(access_custom)) {
+              id(apply_access).execute();
+            }
+    - priority: -100
+      then:
+        - script.execute: boot_report
+
+esp32:
+  board: ${board}
+  cpu_frequency: 160MHz       # 80MHz робило TLS-запити (Telegram, сервер) надто довгими і сторінка плати зависала
+  framework:
+    type: esp-idf
+
+# Зберігати globals у flash швидко: якщо акумулятор розрядиться, стан відключення не загубиться
+preferences:
+  flash_write_interval: 5s
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG   # логи через USB (аналог USB CDC On Boot)
+  logs:
+    http_request: NONE             # інакше при помилці у лог потрапляє URL разом з токеном бота
+
+api:
+  reboot_timeout: 0s          # НЕ перезавантажуватись, якщо Home Assistant недоступний
+  # Універсальна прошивка: без ключа шифрування. Home Assistant сам створить і збереже унікальний ключ при додаванні плати.
+
+ota:
+  - platform: http_request      # оновлення прошивки з нашого сервера за командою (адреса і MD5 перевіряються в light_watcher.h)
+  - platform: esphome
+    id: ota_main
+    password: "lightwatcher"
+  - platform: web_server       # оновлення прошивки з веб-сторінки (кнопка "Оновлення"), захищене логіном web_user/web_password
+
+wifi:
+  on_connect:
+    - lambda: lw_apply_tx_power(id(cfg_wifi_pwr).state);     # ESPHome при кожному підключенні ставить потужність з YAML: повертаємо вибрану на сторінці
+  output_power: 8.5dB         # знижена потужність (на вашій платі повна не працювала)
+  power_save_mode: none     # без енергозбереження Wi-Fi: інакше пакети затримуються, API і сторінка плати зависають на секунди
+  reboot_timeout: 0s          # НЕ перезавантажуватись, якщо роутер ще вантажиться
+  ap:
+    ssid: "Light-Watcher-Setup"
+    password: "setup12345"
+
+# captive_portal вимкнено навмисно: у режимі точки доступу (Light-Watcher-Setup) сторінку першого налаштування
+# віддає власний web_server (http://192.168.4.1). Автоматичного вікна не буде - відкрийте адресу вручну.
+
+# Часовий пояс України з автоматичним переходом на літній/зимовий час (= Europe/Kyiv)
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: "EET-2EEST,M3.5.0/3,M10.5.0/4"
+    servers:
+      - pool.ntp.org
+      - time.google.com
+      - time.cloudflare.com
+    on_time:
+      # Щодня о 00:05 надсилаємо актуальний графік на новий день
+      - seconds: 0
+        minutes: ${daily_minute}
+        hours: ${daily_hour}
+        then:
+          - script.execute: daily_schedule
+
+# Веб-сторінка зі статусом (з логіном і паролем). Для доступу з інтернету прокиньте порт 8080 на роутері.
+# Власна темна сторінка: файл light_watcher.js (поруч із YAML) замінює стандартний інтерфейс ESPHome.
+# Стандартні CSS/JS з інтернету вимкнено (js_url/css_url порожні), тож сторінка працює без інтернету.
+# Якщо збірка видасть помилку на js_include, спробуйте version: 2.
+web_server:
+  port: 8080
+  version: 3
+  css_url: ""
+  js_url: ""
+  js_include: light_watcher.js
+  auth:
+    username: "admin"
+    password: "admin"
+
+http_request:
+  timeout: 10s
+  verify_ssl: false
+  watchdog_timeout: 30s          # для завантаження прошивки (оновлення з сервера)
+
+# Налаштування, які можна змінювати зі сторінки (шестерня) або з Home Assistant.
+# Початкові значення беруться з цього файлу, далі діють збережені у пам'яті плати.
+# Кнопка "Reset Settings" повертає значення з заглушок у цьому файлі.
+text:
+  - platform: template
+    id: cfg_wifi_ssid
+    name: "WiFi SSID"
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 32
+    entity_category: config
+  - platform: template
+    id: cfg_wifi_pass
+    name: "WiFi Password"
+    mode: password
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 63
+    entity_category: config
+  - platform: template
+    id: cfg_ap_pass
+    name: "AP Password"
+    mode: password
+    optimistic: true
+    restore_value: true
+    initial_value: "setup12345"
+    max_length: 63
+    entity_category: config
+  - platform: template
+    id: cfg_ota_pass
+    name: "OTA Password"
+    mode: password
+    optimistic: true
+    restore_value: true
+    initial_value: "lightwatcher"
+    max_length: 64
+    entity_category: config
+  - platform: template
+    id: cfg_web_user
+    name: "Web Username"
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "admin"
+    max_length: 32
+    entity_category: config
+  - platform: template
+    id: cfg_web_pass
+    name: "Web Password"
+    mode: password
+    optimistic: true
+    restore_value: true
+    initial_value: "admin"
+    max_length: 64
+    entity_category: config
+  - platform: template
+    id: cfg_web_port
+    name: "Web Port"
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "8080"
+    max_length: 5
+    entity_category: config
+  - platform: template
+    id: cfg_tg_token
+    name: "Telegram Token"
+    mode: password
+    optimistic: true
+    restore_value: true
+    initial_value: "${tg_token}"
+    max_length: 100
+    entity_category: config
+  - platform: template
+    id: cfg_tg_chat
+    name: "Telegram Chat ID"
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${tg_chat_id}"
+    max_length: 20
+    entity_category: config
+  - platform: template
+    id: cfg_tg_group
+    name: "Telegram Group ID"
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${tg_group_id}"
+    max_length: 20
+    entity_category: config
+  - platform: template
+    id: cfg_outage_region
+    name: "Outage Region"
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${outage_region}"
+    max_length: 40
+    entity_category: config
+    on_value:
+      - lambda: 'id(sched_etag).clear();'  # інший файл/черга: розбираємо заново, а не чекаємо "не змінено"
+      - script.execute: fetch_schedule     # інший регіон: одразу оновлюємо графік
+  - platform: template
+    id: cfg_image_mode
+    name: "Schedule Image"        # changes - кольорова при зміні графіка, weekly - з можливими відключеннями на тиждень, days - сьогодні і завтра, none - без картинки
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "changes"
+    max_length: 10
+    entity_category: config
+  - platform: template
+    id: cfg_daily_image
+    name: "Daily Image"           # картинка щоденного повідомлення: days - таблиця на сьогодні, weekly - з можливими відключеннями на тиждень, none - без картинки
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "days"
+    max_length: 10
+    entity_category: config
+  - platform: template
+    id: cfg_sched_mode
+    name: "Schedule Messages"     # replace - закреслює старі години, нове повідомлення про графік видаляє попереднє за той самий день (останнє за день лишається); all - приходять усі, нічого не видаляється
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "replace"
+    max_length: 10
+    entity_category: config
+  - platform: template
+    id: cfg_sched_sender
+    name: "Schedule Sender"       # board - графіки в Telegram надсилає плата; server - їх надсилає сервер lw-server (плата лише повідомляє про світло)
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "board"
+    max_length: 6
+    entity_category: config
+  - platform: template
+    id: cfg_wifi_pwr
+    name: "Wi-Fi Power"           # потужність передавача Wi-Fi, дБ: 8.5 (найстабільніше, за замовчуванням), 11, 13, 15, 17, 18.5, 20. Змінюється одразу; збільшуйте лише якщо слабкий сигнал
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "8.5"
+    max_length: 4
+    entity_category: config
+    on_value:
+      then:
+        - lambda: |-
+            lw_apply_tx_power(x);
+            // Нова потужність (відмінна від перевіреної) вмикає пробний період: 3 хв стабільного зв'язку підтверджують її, 10 хв без цього - відкат
+            float v = atof(x.c_str());
+            if (fabsf(v - id(wp_safe)) < 0.01f) {
+              id(wp_trial) = false;
+            } else {
+              id(wp_trial) = true;
+              id(wp_trial_ms) = millis();
+              id(wp_ok_s) = 0;
+            }
+  - platform: template
+    id: cfg_weekly
+    name: "Weekly Report"         # on - щонеділі о 23:30 у Telegram приходить тижнева статистика світла (картинка); off - не надсилати. Те саме можна міняти з панелі сервера
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "on"
+    max_length: 3
+    entity_category: config
+  - platform: template
+    id: cfg_district
+    name: "Outage District"       # район для оголошень оператора (наприклад, Білоцерківський); порожньо - усі оголошення. Кілька через кому
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: ""
+    max_length: 64
+    entity_category: config
+  - platform: template
+    id: cfg_outage_group
+    name: "Outage Group"
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${outage_group}"
+    max_length: 10
+    entity_category: config
+    on_value:
+      - lambda: 'id(sched_etag).clear();'  # інший файл/черга: розбираємо заново, а не чекаємо "не змінено"
+      - script.execute: fetch_schedule     # нова черга: одразу оновлюємо графік
+
+globals:
+  - id: access_custom         # true - логін/паролі змінено на сторінці/в HA і вони застосовуються при старті; false - діють значення з заглушок у цьому файлі
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: seen_ts0             # останній відомий графік: доба "сьогодні" (мітка часу) і хеш слотів
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: seen_h0
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: seen_ts1             # доба "завтра"
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: seen_h1
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: seen_slots           # слоти останнього відомого графіка (сьогодні 0..47, завтра 48..95, 96 - заповнено): для закреслення старих годин
+    type: uint8_t[97]
+    restore_value: yes
+  - id: struck_iv           # закреслені години за добу (сьогодні 0..16, завтра 17..33): накопичуються протягом доби
+    type: uint8_t[34]
+    restore_value: yes
+  - id: sched_mid_a          # message_id останнього повідомлення про графік (власнику): його видалимо, коли надійде нове
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: sched_mid_b          # те саме для групи
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: att_mid_a            # message_id останнього оголошення оператора (власнику): видалимо, якщо надійде таке саме
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: att_mid_b
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: att_key_a            # ключ тексту того оголошення (текст разом з датою)
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: att_key_b
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: sched_day_a          # доба (північ, Unix), коли надіслано те повідомлення: попереднє видаляємо лише в межах доби
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: sched_day_b
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: fleet_token           # особистий ключ плати на сервері (видається при реєстрації)
+    type: char[64]
+    restore_value: yes
+  - id: fleet_auth            # заголовок Authorization для запитів до сервера
+    type: std::string
+  - id: fleet_next_ms         # коли наступний сеанс зв'язку з сервером (millis)
+    type: uint32_t
+    initial_value: '0'
+  - id: fleet_interval        # інтервал зв'язку з сервера, с
+    type: int
+    initial_value: '600'
+  - id: fleet_c_id            # черга команд від сервера
+    type: std::vector<int>
+  - id: fleet_c_type
+    type: std::vector<std::string>
+  - id: fleet_c_a
+    type: std::vector<std::string>
+  - id: fleet_c_b
+    type: std::vector<std::string>
+  - id: fleet_cur_id          # команда, що виконується
+    type: int
+    initial_value: '0'
+  - id: fleet_cur_type
+    type: std::string
+  - id: fleet_cur_a
+    type: std::string
+  - id: fleet_cur_b
+    type: std::string
+  - id: fleet_cur_ok
+    type: bool
+    initial_value: 'true'
+  - id: fleet_cur_msg
+    type: std::string
+  - id: fleet_cur_flash       # після підтвердження команди update треба прошитись
+    type: bool
+    initial_value: 'false'
+  - id: seen_att             # хеш останнього оголошення оператора (0 - ще не бачили, 2 - оголошення не було)
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: last_sched_msg_ms    # коли востаннє надсилали повідомлення про зміну графіка (щоб 00:05 не дублювало його)
+    type: uint32_t
+    initial_value: '0'
+  - id: sched_etag           # ETag останнього завантаженого файлу графіка (порожній = завантажити повністю)
+    type: std::string
+  - id: sched_msgs           # повідомлення про зміну графіка, що чекають відправки (після завершення HTTP-запиту)
+    type: std::vector<std::string>
+  - id: outage_count          # к-сть відключень за весь час
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: last_outage_ts        # Unix-час останнього відключення
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: last_restore_ts       # Unix-час останнього відновлення
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: pending_outage        # true - відключення зафіксовано, а відновлення ще ні (на випадок розряду акумулятора)
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: power_state           # поточний стан мережі, який бачить прошивка
+    type: bool
+    initial_value: 'true'
+  - id: ev_ts                 # журнал змін стану мережі для тижневого звіту: Unix-час події
+    type: std::vector<uint32_t>
+  - id: ev_pw                 # ...і новий стан (1 - світло є); надсилається в heartbeat, стирається після підтвердження сервером
+    type: std::vector<uint32_t>
+  - id: wp_safe               # остання ПЕРЕВІРЕНА потужність Wi-Fi (дБ): на неї повертаємось, якщо нова не дала стабільного зв'язку
+    type: float
+    restore_value: true
+    initial_value: '8.5'
+  - id: wp_trial              # триває пробний період нової потужності (зберігається, тож переживає перезавантаження)
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: wp_trial_ms           # момент початку пробного періоду (millis; після перезавантаження відлік іде з нуля)
+    type: uint32_t
+    initial_value: '0'
+  - id: wp_ok_s               # скільки секунд поспіль плата підряд була підключена в пробному періоді
+    type: int
+    initial_value: '0'
+  - id: ev_sent_n             # скільки подій було в останньому heartbeat
+    type: int
+    initial_value: '0'
+  - id: boot_done             # true - початкову перевірку виконано, можна реагувати на зміни
+    type: bool
+    initial_value: 'false'
+  - id: remind_start_ts       # для якого відключення вже надіслано нагадування "скоро відключення"
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: remind_restore_ts     # для якого відновлення вже надіслано нагадування "скоро світло"
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: remind_pend_kind      # нагадування, що зараз відправляється: 1 - про відключення, 2 - про світло
+    type: int
+    initial_value: '0'
+  - id: remind_pend_ts        # для якого відключення/відновлення (Unix-час)
+    type: uint32_t
+    initial_value: '0'
+  - id: tg_cur_ttl            # через скільки секунд видалити поточне повідомлення (0 - не видаляти)
+    type: int
+    initial_value: '0'
+  - id: del_chat              # черга повідомлень на видалення: чат, message_id, millis() коли видалити
+    type: std::vector<std::string>
+  - id: del_id
+    type: std::vector<int>
+  - id: del_at
+    type: std::vector<uint32_t>
+  - id: tg_del_chat           # повідомлення, яке зараз видаляється
+    type: std::string
+  - id: tg_del_mid
+    type: int
+    initial_value: '0'
+  - id: tg_cur_chat           # повідомлення, яке зараз відправляється
+    type: std::string
+  - id: tg_cur_msg
+    type: std::string
+  - id: tg_q_msg              # черга відкладених повідомлень (коли немає WiFi/інтернету)
+    type: std::vector<std::string>
+  - id: tg_q_chat
+    type: std::vector<std::string>
+
+# Діагностика навантаження: скільки вільної пам'яті та наскільки "завантажений" цикл плати
+debug:
+  update_interval: 30s
+
+sensor:
+  - platform: debug
+    free:
+      name: "Heap Free"         # вільна пам'ять (байти)
+    block:
+      name: "Heap Block"        # найбільший суцільний вільний блок (байти): для TLS-з'єднання потрібно ~50 КБ
+    loop_time:
+      name: "Loop Time"         # найдовша ітерація основного циклу за період (мс): тут видно "зависання" на HTTP-запитах
+  - platform: adc
+    id: mains_adc
+    pin: ${adc_pin}
+    name: "Input Voltage Raw"
+    internal: true              # лише для логіки (читається щосекунди), в HA і на сторінку не публікується
+    attenuation: 12db
+    update_interval: 1s
+    samples: 8
+    accuracy_decimals: 2
+  - platform: template        # те саме значення для HA і сторінки, але раз на 10 с: менше трафіку, сторінка не зависає
+    name: "Input Voltage"
+    lambda: 'return id(mains_adc).state;'
+    update_interval: 10s
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    entity_category: diagnostic
+
+  - platform: template
+    name: "Outage Count"
+    lambda: |-
+      // публікуємо лише при зміні, а без змін - раз на 5 хв (менше трафіку, сторінка плати не зависає)
+      static float last = -1.0f;
+      static uint32_t last_ms = 0;
+      float v = (float) id(outage_count);
+      if (v == last && (uint32_t) (millis() - last_ms) < 300000) return {};
+      last = v;
+      last_ms = millis();
+      return v;
+    update_interval: 10s
+    accuracy_decimals: 0
+    state_class: total_increasing
+
+  - platform: template
+    name: "Outage Duration"
+    lambda: |-
+      float v = 0.0f;
+      if (!id(power_state) && id(pending_outage)) {
+        uint32_t now = lw_now();
+        uint32_t from = id(last_outage_ts);
+        if (now && from && now >= from) v = (float) (now - from);
+      }
+      // публікуємо лише при зміні, а без змін - раз на 5 хв
+      static float last = -1.0f;
+      static uint32_t last_ms = 0;
+      if (v == last && (uint32_t) (millis() - last_ms) < 300000) return {};
+      last = v;
+      last_ms = millis();
+      return v;
+    update_interval: 5s
+    unit_of_measurement: "s"
+    device_class: duration
+    accuracy_decimals: 0
+
+  - platform: uptime
+    name: "Uptime"
+    entity_category: diagnostic
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+
+binary_sensor:
+  # false = пристрій ще не налаштований (немає токена/Chat ID): на сторінці відкриється майстер першого налаштування
+  - platform: template
+    id: cfg_configured
+    name: "Configured"
+    entity_category: diagnostic
+    lambda: 'return !id(cfg_tg_token).state.empty() && !id(cfg_tg_chat).state.empty();'
+  - platform: template
+    id: mains_ok
+    name: "Mains Power"
+    device_class: power
+    lambda: |-
+      if (isnan(id(mains_adc).state)) return {};
+      return id(mains_adc).state > ${power_threshold_v};
+    filters:
+      - delayed_on: ${on_delay}
+      - delayed_off: ${off_delay}
+    on_state:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(boot_done) && x != id(power_state);'
+            then:
+              - lambda: |-
+                  id(power_state) = x;
+                  {
+                    auto tm = id(sntp_time).now();               // подія з точним часом для тижневого звіту (без синхронізованого часу сервер визначить сам)
+                    if (tm.is_valid() && id(ev_ts).size() < 24) {
+                      id(ev_ts).push_back((uint32_t) tm.timestamp);
+                      id(ev_pw).push_back(x ? 1 : 0);
+                    }
+                  }
+                  // Сервер надсилає нагадування за станом світла: повідомляємо йому про зміну без очікування планового сеансу
+                  id(fleet_next_ms) = millis() + 20000;
+              - script.execute:
+                  id: handle_power
+                  power: !lambda 'return x;'
+
+text_sensor:
+  - platform: template
+    name: "Last Outage"
+    lambda: 'return lw_time(id(last_outage_ts));'
+    update_interval: 30s
+  - platform: template
+    name: "Last Restore"
+    lambda: 'return lw_time(id(last_restore_ts));'
+    update_interval: 30s
+  - platform: template
+    id: tg_status
+    name: "Telegram Status"
+    entity_category: diagnostic
+  - platform: template
+    id: tg_link_p
+    name: "Telegram Link"
+    entity_category: diagnostic
+  - platform: template
+    id: tg_link_g
+    name: "Telegram Group Link"
+    entity_category: diagnostic
+  - platform: template
+    name: "Schedule Map"        # 96 символів (сьогодні+завтра по півгодини) для графіка на веб-сторінці
+    entity_category: diagnostic
+    lambda: 'return lw_timeline_string(lw_now());'
+    update_interval: 30s
+  - platform: template
+    id: sched_status
+    name: "Schedule Status"
+    entity_category: diagnostic
+  - platform: template
+    name: "Next Planned Outage"
+    lambda: |-
+      std::string r = lw_next_outage(lw_now());
+      return r.empty() ? std::string("—") : r;
+    update_interval: 60s
+  - platform: template
+    name: "Expected Restore"
+    lambda: |-
+      std::string r = lw_expected_restore(lw_now());
+      return r.empty() ? std::string("—") : r;
+    update_interval: 60s
+  - platform: version
+    name: "Firmware Version"      # містить дату збірки: видно, чи залита свіжа прошивка
+    entity_category: diagnostic
+  - platform: template
+    name: "LW Version"            # версія прошивки Light Watcher (та, що бачить сервер)
+    lambda: 'return std::string("${fw_version}");'
+    update_interval: 3600s
+    entity_category: diagnostic
+  - platform: template
+    id: del_status
+    name: "Delete Status"
+    entity_category: diagnostic
+  - platform: template
+    id: cfg_status
+    name: "Settings Status"
+    entity_category: diagnostic
+  - platform: template
+    id: reminder_status
+    name: "Reminder Status"
+    entity_category: diagnostic
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+      entity_category: diagnostic
+    scan_results:             # список мереж поблизу для вибору на сторінці налаштувань (формат «назва: -60dB»)
+      name: "WiFi Networks"
+      entity_category: diagnostic
+      disabled_by_default: true     # у Home Assistant прихований (стан довший за 255 символів там не приймається)
+
+button:
+  - platform: template
+    name: "Test Telegram"
+    on_press:
+      - script.execute:
+          id: tg_send
+          msg: "🔔 Тестове повідомлення Light Watcher"
+  - platform: template
+    name: "Test Auto-Delete"     # тест: повідомлення зникне через 1 хвилину
+    on_press:
+      - script.execute:
+          id: tg_send_one
+          chat: !lambda 'return id(cfg_tg_chat).state;'
+          msg: "🧪 Тест автовидалення: це повідомлення зникне через 1 хв"
+          ttl: 60
+      - if:
+          condition:
+            lambda: 'return !id(cfg_tg_group).state.empty();'
+          then:
+            - script.execute:
+                id: tg_send_one
+                chat: !lambda 'return id(cfg_tg_group).state;'
+                msg: "🧪 Тест автовидалення: це повідомлення зникне через 1 хв"
+                ttl: 60
+  - platform: template
+    name: "Test Schedule"       # тест: оновити графік і надіслати його в Telegram у форматі повідомлення про зміну
+    on_press:
+      - script.execute: test_schedule
+  - platform: template
+    name: "Test Daily"          # тест: надіслати щоденне повідомлення (як о 00:05) з обраною картинкою
+    on_press:
+      - script.execute: test_daily
+  - platform: template
+    name: "Apply WiFi"          # підключитись до нової Wi-Fi мережі (SSID/пароль з налаштувань)
+    entity_category: config
+    on_press:
+      - script.execute: apply_wifi
+  - platform: template
+    name: "Apply Access"        # застосувати логін/пароль сторінки, пароль OTA і пароль точки доступу
+    entity_category: config
+    on_press:
+      - script.execute: apply_access
+  - platform: template
+    name: "Reset Settings"      # повернути налаштування з заглушок у цьому файлі (крім Wi-Fi) і перезавантажитись
+    entity_category: config
+    on_press:
+      - script.execute: reset_settings
+  - platform: restart
+    name: "Restart"
+
+interval:
+  # Пробний період нової потужності Wi-Fi: підтвердити (3 хв підряд на зв'язку) або повернути останню перевірену, якщо за 10 хв стабільності не було
+  - interval: 30s
+    then:
+      - lambda: |-
+          if (!id(wp_trial)) return;
+          bool up = wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected();
+          id(wp_ok_s) = up ? id(wp_ok_s) + 30 : 0;
+          if (id(wp_ok_s) >= 180) {
+            id(wp_safe) = atof(id(cfg_wifi_pwr).state.c_str());
+            id(wp_trial) = false;
+            ESP_LOGI("wifi_power", "потужність %.1f дБ підтверджена", id(wp_safe));
+          } else if (millis() - id(wp_trial_ms) > 600000UL) {
+            char b[8];
+            snprintf(b, sizeof(b), "%g", id(wp_safe));
+            ESP_LOGW("wifi_power", "немає стабільного зв'язку 10 хв: повертаю %s дБ", b);
+            id(wp_trial) = false;
+            id(cfg_wifi_pwr).make_call().set_value(b).perform();
+          }
+  # Раз на хвилину перевіряємо, чи пора на зв'язок із сервером керування
+  - interval: 60s
+    then:
+      - lambda: |-
+          if (std::string("${fleet_host}") == "off") return;
+          uint32_t ms = millis();
+          if (id(fleet_next_ms) == 0) {                 // перший раз: випадкова затримка, щоб плати не стукали одночасно
+            id(fleet_next_ms) = ms + 30000 + (random_uint32() % 120000);
+            return;
+          }
+          if ((int32_t) (ms - id(fleet_next_ms)) < 0) return;
+          bool configured = !id(cfg_tg_token).state.empty() && !id(cfg_tg_chat).state.empty();
+          bool busy = id(tg_send_one).is_running() || id(fetch_schedule).is_running() || id(fleet_sync).is_running() ||
+                      id(fleet_exec).is_running();
+          if (!configured || busy || !wifi::global_wifi_component->is_connected() || !lw_time_valid()) return;
+          if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 50000) {
+            id(fleet_next_ms) = ms + 60000;              // для TLS потрібен великий вільний блок пам'яті
+            return;
+          }
+          id(fleet_next_ms) = ms + (uint32_t) id(fleet_interval) * 1000UL;   // якщо сеанс не вдасться, нижче поставимо коротший повтор
+          id(fleet_sync).execute();
+  # Кожні 30 с перевіряємо, чи пора нагадати про початок/кінець планового відключення
+  - interval: 30s
+    then:
+      - lambda: |-
+          uint32_t now = lw_now();
+          if (!now || !id(boot_done)) return;
+          if (id(cfg_sched_sender).state == "server") {
+            // Нагадування надсилає сервер (за станом світла, який плата йому передає)
+            if (id(reminder_status).state != "Нагадування надсилає сервер") id(reminder_status).publish_state("Нагадування надсилає сервер");
+            return;
+          }
+          const uint32_t window = ${remind_before_min} * 60;
+          if (id(power_state)) {
+            // Світло є: нагадуємо про наступне планове відключення
+            uint32_t st = lw_next_outage_start_ts(now);
+            if (st) {
+              bool sent = id(remind_start_ts) == st;
+              id(reminder_status).publish_state("Відключення " + lw_time(st) + ": нагадування " + (sent ? std::string("відправлено") : "о " + lw_time(st - window)));
+            } else {
+              id(reminder_status).publish_state("Світло є, планових відключень не знайдено");
+            }
+            if (st && st > now && (st - now) <= window && id(remind_start_ts) != st) {
+              id(remind_pend_kind) = 1;
+              id(remind_pend_ts) = st;
+              ESP_LOGI("reminder", "Надсилаю нагадування про відключення о %s", lw_time(st).c_str());
+              std::string msg = "⏰ <b>Через " + std::to_string((st - now + 59) / 60) + " хв планове відключення</b>\n\n";
+              msg += "🗓 " + lw_next_outage(now) + "\n";
+              id(tg_send_temp).execute(msg);
+            }
+          } else {
+            // Світла немає: нагадуємо, що за графіком воно скоро з'явиться
+            uint32_t rt = lw_restore_ts(now);
+            if (rt) {
+              bool sent = id(remind_restore_ts) == rt;
+              id(reminder_status).publish_state("Світло за графіком о " + lw_time(rt) + ": нагадування " + (sent ? std::string("відправлено") : "о " + lw_time(rt - window)));
+            } else {
+              id(reminder_status).publish_state("Світла немає, за графіком зараз відключення немає");
+            }
+            if (rt && rt > now && (rt - now) <= window && id(remind_restore_ts) != rt) {
+              id(remind_pend_kind) = 2;
+              id(remind_pend_ts) = rt;
+              ESP_LOGI("reminder", "Надсилаю нагадування про світло о %s", lw_time(rt).c_str());
+              std::string msg = "⏰ <b>Через " + std::to_string((rt - now + 59) / 60) + " хв за графіком має з'явитись світло</b>\n\n";
+              msg += "🗓 Очікуємо о " + lw_expected_restore(now) + "\n";
+              id(tg_send_temp).execute(msg);
+            }
+          }
+  # Кожні 30 с видаляємо нагадування, яким вийшов термін
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            and:
+              - wifi.connected:
+              - lambda: 'return !id(del_id).empty();'
+          then:
+            - lambda: |-
+                std::vector<std::string> chats;
+                std::vector<int> ids;
+                for (size_t i = 0; i < id(del_id).size();) {
+                  if ((int32_t) (millis() - id(del_at)[i]) >= 0) {
+                    chats.push_back(id(del_chat)[i]);
+                    ids.push_back(id(del_id)[i]);
+                    id(del_chat).erase(id(del_chat).begin() + i);
+                    id(del_id).erase(id(del_id).begin() + i);
+                    id(del_at).erase(id(del_at).begin() + i);
+                  } else {
+                    i++;
+                  }
+                }
+                for (size_t i = 0; i < ids.size(); i++) {
+                  id(tg_delete_one).execute(chats[i], ids[i]);
+                }
+  # Кожні 5 хв перевіряємо графік відключень (джерело на GitHub оновлюється кожні ~5 хв).
+  # Якщо графік на сьогодні/завтра змінився - надсилаємо повідомлення в Telegram.
+  - interval: 5min
+    then:
+      - script.execute: fetch_schedule
+  # Кожні 20 с намагаємось відправити відкладені повідомлення
+  - interval: 20s
+    then:
+      - if:
+          condition:
+            and:
+              - wifi.connected:
+              - lambda: 'return !id(tg_q_msg).empty();'
+          then:
+            - lambda: |-
+                std::vector<std::string> msgs = id(tg_q_msg);
+                std::vector<std::string> chats = id(tg_q_chat);
+                id(tg_q_msg).clear();
+                id(tg_q_chat).clear();
+                for (size_t i = 0; i < msgs.size(); i++) {
+                  id(tg_send_one).execute(chats[i], msgs[i], 0);
+                }
+
+script:
+  # Застосування логіна/пароля сторінки, пароля OTA і пароля запасної точки доступу "на льоту"
+  # (викликається при старті та кнопкою "Apply Access"). Порт сторінки застосовується лише при старті.
+  - id: apply_access
+    then:
+      - lambda: |-
+          id(access_custom) = true;
+          auto *wsb = web_server_base::global_web_server_base;
+          std::string u = id(cfg_web_user).state;
+          std::string p = id(cfg_web_pass).state;
+          if (wsb != nullptr && !u.empty() && p.length() >= 4) {
+            wsb->set_auth_username(u.c_str());
+            wsb->set_auth_password(p.c_str());
+          }
+          std::string o = id(cfg_ota_pass).state;
+          if (o.length() >= 4) {
+            id(ota_main).set_auth_password(o.c_str());
+          }
+          std::string a = id(cfg_ap_pass).state;
+          if (a.length() >= 8 && wifi::global_wifi_component != nullptr) {
+            wifi::WiFiAP ap = wifi::global_wifi_component->get_ap();
+            ap.set_password(a.c_str());
+            wifi::global_wifi_component->set_ap(ap);
+          }
+          id(cfg_status).publish_state("Доступ застосовано (" + lw_time_now() + ")");
+
+  # Підключення до нової Wi-Fi мережі. Якщо не вдалось - повертається стара (action wifi.configure).
+  - id: apply_wifi
+    mode: single
+    then:
+      - lambda: 'id(cfg_status).publish_state("Wi-Fi: підключаюсь до " + id(cfg_wifi_ssid).state + "...");'
+      - wifi.configure:
+          ssid: !lambda 'return id(cfg_wifi_ssid).state;'
+          password: !lambda 'return id(cfg_wifi_pass).state;'
+          save: true
+          timeout: 40s
+          on_connect:
+            - lambda: 'id(cfg_status).publish_state("Wi-Fi: підключено до " + id(cfg_wifi_ssid).state + ", перезавантаження…");'
+            - delay: 5s
+            - lambda: 'App.safe_reboot();'     # чистий старт: порт і доступ беруться зі збережених налаштувань
+          on_error:
+            - lambda: 'id(cfg_status).publish_state("Wi-Fi: не вдалось підключитись, повернуто попередню мережу");'
+
+  # Повернення налаштувань до значень з заглушок у цьому файлі (крім Wi-Fi) і перезавантаження
+  - id: reset_settings
+    then:
+      - lambda: 'id(access_custom) = false;'      # після перезавантаження діють логін/паролі з заглушок у цьому файлі
+      - text.set:
+          id: cfg_ap_pass
+          value: "setup12345"
+      - text.set:
+          id: cfg_ota_pass
+          value: "lightwatcher"
+      - text.set:
+          id: cfg_web_user
+          value: "admin"
+      - text.set:
+          id: cfg_web_pass
+          value: "admin"
+      - text.set:
+          id: cfg_web_port
+          value: "8080"
+      - text.set:
+          id: cfg_tg_token
+          value: "${tg_token}"
+      - text.set:
+          id: cfg_tg_chat
+          value: "${tg_chat_id}"
+      - text.set:
+          id: cfg_tg_group
+          value: "${tg_group_id}"
+      - text.set:
+          id: cfg_image_mode
+          value: "changes"
+      - text.set:
+          id: cfg_daily_image
+          value: "days"
+      - text.set:
+          id: cfg_sched_mode
+          value: "replace"
+      - text.set:
+          id: cfg_sched_sender
+          value: "board"
+      - text.set:
+          id: cfg_district
+          value: ""
+      - text.set:
+          id: cfg_outage_region
+          value: "${outage_region}"
+      - text.set:
+          id: cfg_outage_group
+          value: "${outage_group}"
+      - delay: 1s
+      - lambda: 'App.safe_reboot();'
+
+  # Завантаження графіка відключень (github.com/Baskerville42/outage-data-ua)
+  - id: fetch_schedule
+    mode: single
+    then:
+      # Регіон "off" = графік вимкнено: нічого не завантажуємо, рядків про графік і нагадувань немає
+      - if:
+          condition:
+            lambda: 'return id(cfg_outage_region).state == "off";'
+          then:
+            - lambda: |-
+                lw_schedule.days.clear();
+                lw_schedule.fetched_at = 0;
+                id(sched_status).publish_state("Вимкнено (без графіка)");
+            - script.stop: fetch_schedule
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - http_request.get:
+                url: !lambda 'return lw_source(id(cfg_outage_region).state).url;'
+                # Умовний запит: якщо файл не змінився, GitHub відповідає 304 без тіла (не качаємо ~30 КБ і не розбираємо)
+                request_headers:
+                  If-None-Match: !lambda 'return id(sched_etag).empty() ? "\"none\"" : id(sched_etag).c_str();'
+                collect_headers:
+                  - etag
+                capture_response: true
+                max_response_buffer_size: 32768   # потрібен лише початок файлу (fact), решта обрізається
+                on_response:
+                  then:
+                    - lambda: |-
+                        if (response->status_code == 304) {
+                          // Файл не змінився з останньої перевірки: графік у пам'яті актуальний
+                          uint32_t n304 = lw_now();
+                          if (n304 && !lw_schedule_ready(n304)) {
+                            id(sched_status).publish_state("Джерело не має графіка на сьогодні (застаріле?) " + lw_time_now());
+                          } else {
+                            id(sched_status).publish_state("OK, без змін (" + lw_time_now() + ")");
+                          }
+                        } else if (response->status_code != 200) {
+                          ESP_LOGW("schedule", "Код відповіді %d", response->status_code);
+                          id(sched_status).publish_state("Помилка завантаження: код " + std::to_string(response->status_code));
+                        } else if (lw_parse_schedule(body, id(cfg_outage_group).state, id(cfg_outage_region).state)) {
+                          uint32_t chk_now = lw_now();
+                          if (chk_now && !lw_schedule_ready(chk_now)) {
+                            // Файл завантажено, але в ньому немає графіка на сьогодні (джерело не оновлюється)
+                            id(sched_status).publish_state("Джерело не має графіка на сьогодні (застаріле?) " + lw_time_now());
+                          } else {
+                            id(sched_status).publish_state("OK (" + lw_time_now() + ")");
+                          }
+                          id(sched_etag) = response->get_response_header("etag");   // запам'ятовуємо версію файлу
+                          // Порівнюємо з попереднім графіком: відправимо після завершення цього запиту
+                          std::vector<std::string> msgs = lw_detect_changes(lw_now(), id(cfg_outage_group).state,
+                              id(cfg_outage_region).state, id(seen_ts0), id(seen_h0), id(seen_ts1), id(seen_h1),
+                              id(cfg_image_mode).state, id(seen_slots), id(cfg_sched_mode).state == "replace", id(cfg_daily_image).state, id(struck_iv));
+                          // Нове оголошення оператора (наприклад, екстрені відключення, графіки не діють)
+                          std::string att = lw_detect_attention(id(seen_att), id(cfg_district).state);
+                          // Якщо графіки надсилає сервер: стан змін ведемо (щоб при поверненні не було зайвого повідомлення), але не надсилаємо
+                          if (id(cfg_sched_sender).state != "server") {
+                            for (size_t i = 0; i < msgs.size(); i++) id(sched_msgs).push_back(msgs[i]);
+                            if (!att.empty()) id(sched_msgs).push_back(att);
+                          }
+                        } else {
+                          id(sched_etag).clear();
+                          ESP_LOGW("schedule", "Групу не знайдено у даних");
+                          id(sched_status).publish_state("Групу " + id(cfg_outage_group).state + " не знайдено у даних");
+                        }
+                on_error:
+                  then:
+                    - lambda: |-
+                        ESP_LOGW("schedule", "Не вдалося завантажити графік");
+                        id(sched_status).publish_state("Не вдалося завантажити графік");
+
+      # Відправляємо повідомлення про зміни графіка (після закриття з'єднання з GitHub)
+      - lambda: |-
+          std::vector<std::string> msgs = id(sched_msgs);
+          id(sched_msgs).clear();
+          if (!msgs.empty()) id(last_sched_msg_ms) = millis() | 1;
+          for (size_t i = 0; i < msgs.size(); i++) id(tg_send).execute(msgs[i]);
+
+  # Щоденне повідомлення о 00:05: оновлюємо графік і надсилаємо актуальний графік на сьогодні
+  - id: daily_schedule
+    mode: single
+    then:
+      - script.execute: fetch_schedule
+      - wait_until:
+          condition:
+            not:
+              script.is_running: fetch_schedule
+          timeout: 40s
+      - lambda: |-
+          if (id(cfg_sched_sender).state == "server") {
+            id(cfg_status).publish_state("Щоденний графік надсилає сервер (" + lw_time_now() + ")");
+            return;
+          }
+          // Якщо під час оновлення щойно надіслано повідомлення про зміну графіка - не дублюємо його
+          if (id(last_sched_msg_ms) != 0 && (uint32_t) (millis() - id(last_sched_msg_ms)) < 180000) {
+            id(cfg_status).publish_state("Щоденний графік: уже надіслано як оновлення (" + lw_time_now() + ")");
+            return;
+          }
+          std::string m = lw_daily_message(lw_now(), id(cfg_outage_group).state, id(cfg_outage_region).state, id(cfg_daily_image).state, id(cfg_sched_mode).state == "replace");
+          if (m.empty()) {
+            id(cfg_status).publish_state("Щоденний графік: графіка немає (регіон off або помилка завантаження)");
+            return;
+          }
+          id(tg_send).execute(m);
+          id(cfg_status).publish_state("Щоденний графік надіслано (" + lw_time_now() + ")");
+
+  # Тест графіка: оновлює графік і надсилає його в Telegram (такий самий вигляд, як при зміні графіка)
+  - id: test_schedule
+    mode: single
+    then:
+      - script.execute: fetch_schedule
+      - wait_until:
+          condition:
+            not:
+              script.is_running: fetch_schedule
+          timeout: 30s
+      - lambda: |-
+          std::string m = lw_schedule_test_message(lw_now(), id(cfg_outage_group).state, id(cfg_outage_region).state, id(cfg_image_mode).state);
+          if (m.empty()) {
+            id(cfg_status).publish_state("Тест графіка: графік вимкнено або ще не завантажено");
+            id(tg_status).publish_state("Тест графіка: графіка немає (регіон off або помилка завантаження)");
+          } else {
+            id(tg_send).execute(m);
+            id(cfg_status).publish_state("Тест графіка: надіслано (" + lw_time_now() + ")");
+          }
+
+  # Тест щоденного повідомлення: оновлює графік і надсилає його так само, як о 00:05 (без позначки заміни, нічого не видаляє)
+  - id: test_daily
+    mode: single
+    then:
+      - script.execute: fetch_schedule
+      - wait_until:
+          condition:
+            not:
+              script.is_running: fetch_schedule
+          timeout: 30s
+      - lambda: |-
+          std::string m = lw_daily_message(lw_now(), id(cfg_outage_group).state, id(cfg_outage_region).state, id(cfg_daily_image).state, false);
+          if (m.empty()) {
+            id(cfg_status).publish_state("Тест щоденного: графік вимкнено або ще не завантажено");
+          } else {
+            id(tg_send).execute(m + "\n🧪 <i>Тест: щоденне повідомлення надіслано кнопкою зі сторінки</i>\n");
+            id(cfg_status).publish_state("Тест щоденного: надіслано (" + lw_time_now() + ")");
+          }
+
+  # Сеанс зв'язку з сервером: реєстрація (якщо ключа ще немає) або "я жива" з отриманням команд
+  - id: fleet_sync
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return id(fleet_token)[0] == 0;'
+          then:
+            - script.execute: fleet_register
+          else:
+            - script.execute: fleet_heartbeat
+
+  - id: fleet_register
+    mode: single
+    then:
+      - http_request.post:
+          url: "https://${fleet_host}/v1/register"
+          request_headers:
+            Content-Type: application/json
+          json: !lambda |-
+            root["mac"] = get_mac_address_pretty();
+            root["chip"] = "${fleet_chip}";
+            root["fw"] = "${fw_version}";
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  int code = response->status_code;
+                  if (code == 200) {
+                    bool ok = false;
+                    json::parse_json(body, [&](JsonObject root) -> bool {
+                      const char *t = root["token"] | "";
+                      if (strlen(t) >= 20 && strlen(t) < 63) {
+                        strncpy(id(fleet_token), t, 63);
+                        id(fleet_token)[63] = 0;
+                        ok = true;
+                      }
+                      int iv = root["interval"] | 0;
+                      if (iv >= 120 && iv <= 3600) id(fleet_interval) = iv;
+                      return true;
+                    });
+                    ESP_LOGI("fleet", ok ? "Зареєстровано на сервері" : "Сервер не повернув ключ");
+                    id(fleet_next_ms) = millis() + (ok ? 5000 : 300000);
+                  } else {
+                    ESP_LOGW("fleet", "Реєстрація: код %d", code);
+                    id(fleet_next_ms) = millis() + 600000;   // 409: плату вже зареєстровано, але ключ втрачено - адміністратор має "забути" її на сервері
+                  }
+          on_error:
+            then:
+              - lambda: 'id(fleet_next_ms) = millis() + 180000;'
+
+  - id: fleet_heartbeat
+    mode: single
+    then:
+      - lambda: 'id(fleet_auth) = std::string("Bearer ") + id(fleet_token);'
+      - http_request.post:
+          url: "https://${fleet_host}/v1/heartbeat"
+          request_headers:
+            Content-Type: application/json
+            Authorization: !lambda 'return id(fleet_auth).c_str();'
+          json: !lambda |-
+            root["fw"] = "${fw_version}";
+            root["uptime"] = (uint32_t) (millis() / 1000);
+            root["power"] = id(power_state);
+            JsonArray evs = root["events"].to<JsonArray>();
+            id(ev_sent_n) = (int) id(ev_ts).size();
+            for (int i = 0; i < id(ev_sent_n); i++) {
+              JsonArray e = evs.add<JsonArray>();
+              e.add(id(ev_ts)[i]);
+              e.add((int) id(ev_pw)[i]);
+            }
+            root["rssi"] = (int) wifi::global_wifi_component->wifi_rssi();
+            root["heap"] = (uint32_t) esp_get_free_heap_size();
+            JsonObject s = root["settings"].to<JsonObject>();
+            s["schedule_image"] = id(cfg_image_mode).state;
+            s["daily_image"] = id(cfg_daily_image).state;
+            s["schedule_messages"] = id(cfg_sched_mode).state;
+            s["schedule_sender"] = id(cfg_sched_sender).state;
+            s["weekly_report"] = id(cfg_weekly).state;
+            s["wifi_power"] = id(cfg_wifi_pwr).state;
+            s["outage_region"] = id(cfg_outage_region).state;
+            s["outage_group"] = id(cfg_outage_group).state;
+            s["outage_district"] = id(cfg_district).state;
+            s["telegram_chat_id"] = id(cfg_tg_chat).state;
+            s["telegram_group_id"] = id(cfg_tg_group).state;
+            s["web_username"] = id(cfg_web_user).state;
+            s["web_port"] = id(cfg_web_port).state;
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  int code = response->status_code;
+                  if (code == 401) {
+                    id(fleet_token)[0] = 0;               // сервер не знає цей ключ: зареєструємось заново
+                    id(fleet_next_ms) = millis() + 60000;
+                    return;
+                  }
+                  if (code != 200) {
+                    id(fleet_next_ms) = millis() + 180000;
+                    return;
+                  }
+                  {
+                    int n = id(ev_sent_n);                // сервер прийняв події: стираємо надіслані (нові лишаються)
+                    if (n > (int) id(ev_ts).size()) n = (int) id(ev_ts).size();
+                    id(ev_ts).erase(id(ev_ts).begin(), id(ev_ts).begin() + n);
+                    id(ev_pw).erase(id(ev_pw).begin(), id(ev_pw).begin() + n);
+                    id(ev_sent_n) = 0;
+                  }
+                  json::parse_json(body, [&](JsonObject root) -> bool {
+                    int iv = root["interval"] | 0;
+                    if (iv >= 120 && iv <= 3600) id(fleet_interval) = iv;
+                    // Посилання для підключення чату до спільного бота сервера (показуються на сторінці плати)
+                    const char *lp = root["tg_private"] | "";
+                    const char *lg = root["tg_group"] | "";
+                    if (lp[0] && id(tg_link_p).state != lp) id(tg_link_p).publish_state(lp);
+                    if (lg[0] && id(tg_link_g).state != lg) id(tg_link_g).publish_state(lg);
+                    id(fleet_next_ms) = millis() + (uint32_t) id(fleet_interval) * 1000UL;
+                    JsonArray arr = root["commands"].as<JsonArray>();
+                    for (JsonObject c : arr) {
+                      if (id(fleet_c_id).size() >= 5) break;
+                      id(fleet_c_id).push_back(c["id"] | 0);
+                      id(fleet_c_type).push_back(std::string(c["type"] | ""));
+                      if (c["key"].is<const char *>()) {
+                        id(fleet_c_a).push_back(std::string(c["key"] | ""));
+                        id(fleet_c_b).push_back(std::string(c["value"] | ""));
+                      } else {
+                        id(fleet_c_a).push_back(std::string(c["url"] | ""));
+                        id(fleet_c_b).push_back(std::string(c["md5"] | ""));
+                      }
+                    }
+                    return true;
+                  });
+          on_error:
+            then:
+              - lambda: 'id(fleet_next_ms) = millis() + 180000;'
+      - script.execute: fleet_exec
+
+  # Виконання команд, отриманих від сервера: спочатку підтвердження, потім (для restart/update) сама дія
+  - id: fleet_exec
+    mode: single
+    then:
+      - while:
+          condition:
+            lambda: 'return !id(fleet_c_id).empty();'
+          then:
+            - lambda: |-
+                id(fleet_cur_id) = id(fleet_c_id)[0];
+                id(fleet_cur_type) = id(fleet_c_type)[0];
+                id(fleet_cur_a) = id(fleet_c_a)[0];
+                id(fleet_cur_b) = id(fleet_c_b)[0];
+                id(fleet_c_id).erase(id(fleet_c_id).begin());
+                id(fleet_c_type).erase(id(fleet_c_type).begin());
+                id(fleet_c_a).erase(id(fleet_c_a).begin());
+                id(fleet_c_b).erase(id(fleet_c_b).begin());
+                id(fleet_cur_ok) = true;
+                id(fleet_cur_msg) = "ok";
+                id(fleet_cur_flash) = false;
+                const std::string &t = id(fleet_cur_type);
+                const std::string &k = id(fleet_cur_a);
+                const std::string &v = id(fleet_cur_b);
+                if (t == "set") {
+                  if (!lw_fleet_setting_ok(k, v)) {
+                    id(fleet_cur_ok) = false;
+                    id(fleet_cur_msg) = "відхилено";
+                  } else if (k == "schedule_image") id(cfg_image_mode).make_call().set_value(v).perform();
+                  else if (k == "daily_image") id(cfg_daily_image).make_call().set_value(v).perform();
+                  else if (k == "schedule_messages") id(cfg_sched_mode).make_call().set_value(v).perform();
+                  else if (k == "schedule_sender") id(cfg_sched_sender).make_call().set_value(v).perform();
+                  else if (k == "weekly_report") id(cfg_weekly).make_call().set_value(v).perform();
+                  else if (k == "wifi_power") id(cfg_wifi_pwr).make_call().set_value(v).perform();
+                  else if (k == "outage_region") id(cfg_outage_region).make_call().set_value(v).perform();
+                  else if (k == "outage_group") id(cfg_outage_group).make_call().set_value(v).perform();
+                  else if (k == "outage_district") id(cfg_district).make_call().set_value(v).perform();
+                  else if (k == "telegram_chat_id") id(cfg_tg_chat).make_call().set_value(v).perform();
+                  else if (k == "telegram_group_id") id(cfg_tg_group).make_call().set_value(v).perform();
+                  else if (k == "telegram_token") id(cfg_tg_token).make_call().set_value(v).perform();
+                  else if (k == "web_username") id(cfg_web_user).make_call().set_value(v).perform();
+                  else if (k == "web_password") id(cfg_web_pass).make_call().set_value(v).perform();
+                  else if (k == "web_port") id(cfg_web_port).make_call().set_value(v).perform();
+                  else if (k == "ap_password") id(cfg_ap_pass).make_call().set_value(v).perform();
+                  else if (k == "ota_password") id(cfg_ota_pass).make_call().set_value(v).perform();
+                } else if (t == "test_telegram") {
+                  id(tg_send).execute("🔔 Тестове повідомлення Light Watcher");
+                } else if (t == "test_schedule") {
+                  id(test_schedule).execute();
+                } else if (t == "test_daily") {
+                  id(test_daily).execute();
+                } else if (t == "report") {
+                  if (id(cfg_weekly).state == "off") {
+                    id(fleet_cur_msg) = "звіт вимкнено на платі";
+                  } else if (lw_report_ok(k, "${fleet_host}") && !v.empty() && v.size() <= 900) {
+                    id(tg_send).execute(std::string("@@IMG:") + k + "\n" + v);        // тижневий звіт: картинка з нашого сервера, надсилає плата
+                  } else {
+                    id(fleet_cur_ok) = false;
+                    id(fleet_cur_msg) = "недопустимий звіт";
+                  }
+                } else if (t == "restart") {
+                  id(fleet_cur_msg) = "перезавантаження";
+                } else if (t == "update") {
+                  if (lw_fleet_update_ok(k, v, "${fleet_host}")) {
+                    id(fleet_cur_flash) = true;
+                    id(fleet_cur_msg) = "оновлення розпочато";
+                  } else {
+                    id(fleet_cur_ok) = false;
+                    id(fleet_cur_msg) = "адреса або MD5 прошивки недопустимі";
+                  }
+                } else {
+                  id(fleet_cur_ok) = false;
+                  id(fleet_cur_msg) = "невідома команда";
+                }
+            - script.execute: fleet_ack
+            - script.wait: fleet_ack
+            - lambda: |-
+                if (id(fleet_cur_type) == "set") id(fleet_cur_b).clear();   // не тримаємо секретне значення в пам'яті
+            - if:
+                condition:
+                  lambda: |-
+                    if (!id(fleet_cur_ok)) return false;
+                    const std::string &t = id(fleet_cur_type);
+                    const std::string &k = id(fleet_cur_a);
+                    return t == "restart" || (t == "set" && (k == "web_username" || k == "web_password" || k == "web_port" || k == "ap_password" || k == "ota_password"));
+                then:
+                  - delay: 2s
+                  - lambda: 'App.safe_reboot();'
+            - if:
+                condition:
+                  lambda: 'return id(fleet_cur_flash);'
+                then:
+                  - ota.http_request.flash:
+                      md5: !lambda 'return id(fleet_cur_b);'
+                      url: !lambda 'return id(fleet_cur_a);'
+            - delay: 1s
+
+  - id: fleet_ack
+    mode: queued
+    then:
+      - lambda: 'id(fleet_auth) = std::string("Bearer ") + id(fleet_token);'
+      - http_request.post:
+          url: "https://${fleet_host}/v1/ack"
+          request_headers:
+            Content-Type: application/json
+            Authorization: !lambda 'return id(fleet_auth).c_str();'
+          json: !lambda |-
+            root["id"] = id(fleet_cur_id);
+            root["ok"] = id(fleet_cur_ok);
+            root["msg"] = id(fleet_cur_msg);
+
+  # Початкова перевірка після запуску (аналог setup() у Arduino-прошивці)
+  - id: boot_report
+    then:
+      - wait_until:
+          condition:
+            lambda: 'return !isnan(id(mains_adc).state);'
+          timeout: 10s
+      - lambda: |-
+          id(power_state) = !isnan(id(mains_adc).state) && id(mains_adc).state > ${power_threshold_v};
+          id(boot_done) = true;
+      # Чекаємо WiFi і синхронізацію часу (до 2 хв); якщо не дочекались - повідомлення піде у чергу
+      - wait_until:
+          condition:
+            and:
+              - wifi.connected:
+              - lambda: 'return lw_time_valid();'
+          timeout: 120s
+      # Підтягуємо графік відключень (для рядків "Наступне планове" / "Очікуємо за розкладом")
+      - script.execute: fetch_schedule
+      - wait_until:
+          condition:
+            not:
+              script.is_running: fetch_schedule
+          timeout: 30s
+      - lambda: |-
+          bool power = id(power_state);
+          uint32_t now = lw_now();
+          std::string msg;
+          if (power && id(pending_outage)) {
+            // Було відключення, а пристрій перезапустився: ймовірно, розрядився акумулятор
+            msg = "🟢 <b>СВІТЛО З'ЯВИЛОСЯ</b>\n\n";
+            msg += "🕐 Час відновлення: " + lw_time_now() + "\n";
+            msg += "⏱ Тривалість відключення: " + lw_duration_between(id(last_outage_ts), now) + "\n";
+            std::string nx = lw_next_outage(now);
+            if (!nx.empty()) msg += "🗓 Наступне планове: <b>" + nx + "</b>\n";
+            msg += "⚠️ Заряд акумулятора був критичний та пристрій вимкнувся...\n";
+            msg += "🔌 Живлення від мережі відновлено\n";
+            id(pending_outage) = false;
+            id(last_restore_ts) = now;
+          } else {
+            msg = "⚡ <b>Light Watcher активовано</b>\n\n";
+            msg += "🕐 Час запуску: " + lw_time_now() + "\n";
+            msg += "💡 Електромережа: ";
+            if (power) {
+              msg += "<b>ПРИСУТНЯ</b> ✅\n";
+            } else {
+              msg += "<b>ВІДСУТНЯ</b> ⚠️\n";
+              msg += "⚠️ Пристрій запущено на резервному живленні";
+              std::string er = lw_expected_restore(now);
+              if (!er.empty()) msg += "\n🗓 Очікуємо за розкладом о <b>" + er + "</b>";
+              if (!id(pending_outage)) {
+                id(pending_outage) = true;
+                id(last_outage_ts) = now;
+              }
+            }
+          }
+          id(tg_send).execute(msg);
+
+  # Реакція на зміну стану мережі
+  - id: handle_power
+    parameters:
+      power: bool
+    then:
+      - lambda: |-
+          uint32_t now = lw_now();
+          std::string msg;
+          if (!power) {
+            id(outage_count)++;
+            id(pending_outage) = true;
+            id(last_outage_ts) = now;
+            msg = "🔴 <b>СВІТЛО ВИМКНУЛИ</b>\n\n";
+            msg += "🕐 Час відключення: " + lw_time_now() + "\n";
+            std::string er = lw_expected_restore(now);
+            if (!er.empty()) {
+              msg += "🗓 Очікуємо за розкладом о <b>" + er + "</b>\n";
+            } else if (lw_schedule_ready(now)) {
+              msg += "⚠️ За графіком зараз відключення немає\n";
+            }
+          } else {
+            msg = "🟢 <b>СВІТЛО З'ЯВИЛОСЯ</b>\n\n";
+            msg += "🕐 Час відновлення: " + lw_time_now() + "\n";
+            msg += "⏱ Тривалість відключення: " + lw_duration_between(id(last_outage_ts), now) + "\n";
+            std::string nx = lw_next_outage(now);
+            if (!nx.empty()) msg += "🗓 Наступне планове: <b>" + nx + "</b>\n";
+            id(pending_outage) = false;
+            id(last_restore_ts) = now;
+          }
+          id(tg_send).execute(msg);
+
+  # Відправка повідомлення власнику (і в групу, якщо задано)
+  - id: tg_send
+    mode: queued
+    max_runs: 10
+    parameters:
+      msg: string
+    then:
+      - script.execute:
+          id: tg_send_one
+          chat: !lambda 'return id(cfg_tg_chat).state;'
+          msg: !lambda 'return msg;'
+          ttl: 0
+      - if:
+          condition:
+            lambda: 'return !id(cfg_tg_group).state.empty();'
+          then:
+            - script.execute:
+                id: tg_send_one
+                chat: !lambda 'return id(cfg_tg_group).state;'
+                msg: !lambda 'return msg;'
+                ttl: 0
+
+  # Тимчасове повідомлення (нагадування): відправляється власнику/в групу і видаляється через ${delete_after_min} хв.
+  # Якщо немає зв'язку - нагадування не відкладається в чергу (воно б застаріло), а повторюється кожні 30 с,
+  # доки Telegram його не прийме або не мине час до події.
+  - id: tg_send_temp
+    mode: queued
+    max_runs: 5
+    parameters:
+      msg: string
+    then:
+      - script.execute:
+          id: tg_send_one
+          chat: !lambda 'return id(cfg_tg_chat).state;'
+          msg: !lambda 'return msg;'
+          ttl: !lambda 'return ${delete_after_min} * 60;'
+      - if:
+          condition:
+            lambda: 'return !id(cfg_tg_group).state.empty();'
+          then:
+            - script.execute:
+                id: tg_send_one
+                chat: !lambda 'return id(cfg_tg_group).state;'
+                msg: !lambda 'return msg;'
+                ttl: !lambda 'return ${delete_after_min} * 60;'
+
+  # Видалення одного повідомлення з Telegram
+  - id: tg_delete_one
+    mode: queued
+    max_runs: 10
+    parameters:
+      chat: string
+      mid: int
+    then:
+      - lambda: |-
+          id(tg_del_chat) = chat;
+          id(tg_del_mid) = mid;
+      - http_request.post:
+          url: !lambda 'return "https://api.telegram.org/bot" + id(cfg_tg_token).state + "/deleteMessage";'
+          request_headers:
+            Content-Type: application/json
+          body: !lambda |-
+            return "{\"chat_id\":\"" + id(tg_del_chat) + "\",\"message_id\":" + std::to_string(id(tg_del_mid)) + "}";
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  int code = response->status_code;
+                  if (code == 200) {
+                    ESP_LOGI("telegram", "Нагадування видалено");
+                    id(del_status).publish_state("OK " + lw_tail(id(tg_del_chat)) + " #" + std::to_string(id(tg_del_mid)) + " (" + lw_time_now() + ")");
+                  } else if (code == 429 || code >= 500 || code < 0) {
+                    // Тимчасова помилка: спробуємо ще раз за хвилину
+                    id(del_chat).push_back(id(tg_del_chat));
+                    id(del_id).push_back(id(tg_del_mid));
+                    id(del_at).push_back(millis() + 60000);
+                    id(del_status).publish_state("Тимчасова помилка " + std::to_string(code) + " " + lw_tail(id(tg_del_chat)) + " #" + std::to_string(id(tg_del_mid)) + ", повторимо");
+                  } else {
+                    // Зазвичай немає права видаляти (для каналу потрібне право "Видалення повідомлень") або повідомлення вже видалене
+                    ESP_LOGW("telegram", "Не вдалося видалити повідомлення, код %d: %s", code, body.c_str());
+                    id(del_status).publish_state("Помилка " + std::to_string(code) + " " + lw_tail(id(tg_del_chat)) + " #" + std::to_string(id(tg_del_mid)) + ": " + body.substr(0, 120));
+                  }
+          on_error:
+            then:
+              - lambda: |-
+                  id(del_chat).push_back(id(tg_del_chat));
+                  id(del_id).push_back(id(tg_del_mid));
+                  id(del_at).push_back(millis() + 60000);
+                  id(del_status).publish_state("Помилка зв'язку, повторимо");
+      - delay: 1s
+
+  # Відправка одного повідомлення в один чат
+  - id: tg_send_one
+    mode: queued
+    max_runs: 20
+    parameters:
+      chat: string
+      msg: string
+      ttl: int
+    then:
+      - lambda: |-
+          id(tg_cur_chat) = chat;
+          id(tg_cur_msg) = msg;
+          id(tg_cur_ttl) = ttl;
+      - if:
+          condition:
+            and:
+              - wifi.connected:
+              - lambda: 'return !id(cfg_tg_token).state.empty() && !id(cfg_tg_chat).state.empty();'
+          then:
+            - http_request.post:
+                url: !lambda 'return "https://api.telegram.org/bot" + id(cfg_tg_token).state + "/sendMessage";'
+                request_headers:
+                  Content-Type: application/json
+                json: !lambda |-
+                  std::string text;
+                  std::string img;
+                  lw_split_img(id(tg_cur_msg), img, text);   // повідомлення може починатися з "@@IMG:<url>"
+                  root["chat_id"] = id(tg_cur_chat);
+                  root["text"] = text;
+                  root["parse_mode"] = "HTML";
+                  if (!img.empty()) {
+                    // картинка графіка зверху над текстом (якщо Telegram не зможе її завантажити - повідомлення просто без неї)
+                    root["link_preview_options"]["url"] = img;
+                    root["link_preview_options"]["show_above_text"] = true;
+                    root["link_preview_options"]["prefer_large_media"] = true;
+                  }
+                capture_response: true
+                on_response:
+                  then:
+                    - lambda: |-
+                        int code = response->status_code;
+                        if (code == 200) {
+                          id(tg_status).publish_state("OK " + lw_tail(id(tg_cur_chat)) + " (" + lw_time_now() + ")");
+                          if (id(cfg_sched_mode).state == "replace" && lw_is_sched(id(tg_cur_msg))) {
+                            // Нове повідомлення про графік доставлено: попереднє за ту саму добу видаляємо.
+                            // Останнє повідомлення попередньої доби залишається в чаті.
+                            int mid = lw_parse_message_id(body);
+                            if (mid > 0) {
+                              uint32_t today;
+                              lw_cur_slot(lw_now(), today);
+                              bool owner = (id(tg_cur_chat) == id(cfg_tg_chat).state);
+                              int old = owner ? id(sched_mid_a) : id(sched_mid_b);
+                              uint32_t oldday = owner ? id(sched_day_a) : id(sched_day_b);
+                              if (owner) { id(sched_mid_a) = mid; id(sched_day_a) = today; }
+                              else { id(sched_mid_b) = mid; id(sched_day_b) = today; }
+                              if (old > 0 && old != mid && today != 0 && oldday == today && id(del_id).size() < 20) {
+                                id(del_chat).push_back(id(tg_cur_chat));
+                                id(del_id).push_back(old);
+                                id(del_at).push_back(millis() + 1500);
+                              }
+                            }
+                          }
+                          if (lw_is_att(id(tg_cur_msg))) {
+                            // Таке саме оголошення оператора (з тією самою датою): попереднє видаляємо
+                            int mid = lw_parse_message_id(body);
+                            if (mid > 0) {
+                              bool owner = (id(tg_cur_chat) == id(cfg_tg_chat).state);
+                              uint32_t key = lw_att_key(id(tg_cur_msg));
+                              int old = owner ? id(att_mid_a) : id(att_mid_b);
+                              uint32_t oldkey = owner ? id(att_key_a) : id(att_key_b);
+                              if (owner) { id(att_mid_a) = mid; id(att_key_a) = key; }
+                              else { id(att_mid_b) = mid; id(att_key_b) = key; }
+                              if (old > 0 && old != mid && oldkey == key && id(del_id).size() < 20) {
+                                id(del_chat).push_back(id(tg_cur_chat));
+                                id(del_id).push_back(old);
+                                id(del_at).push_back(millis() + 1500);
+                              }
+                            }
+                          }
+                          if (id(tg_cur_ttl) > 0) {
+                            // Нагадування доставлено: більше його не повторюємо
+                            if (id(remind_pend_kind) == 1) id(remind_start_ts) = id(remind_pend_ts);
+                            else if (id(remind_pend_kind) == 2) id(remind_restore_ts) = id(remind_pend_ts);
+                            id(remind_pend_kind) = 0;
+                            // Запам'ятовуємо message_id, щоб видалити нагадування через заданий час
+                            int mid = lw_parse_message_id(body);
+                            if (mid > 0 && id(del_id).size() < 20) {
+                              id(del_chat).push_back(id(tg_cur_chat));
+                              id(del_id).push_back(mid);
+                              id(del_at).push_back(millis() + (uint32_t) id(tg_cur_ttl) * 1000UL);
+                              ESP_LOGI("telegram", "Повідомлення %s #%d буде видалено через %d с", lw_tail(id(tg_cur_chat)).c_str(), mid, id(tg_cur_ttl));
+                            } else {
+                              ESP_LOGW("telegram", "Не вдалося отримати message_id для видалення");
+                            }
+                          }
+                        } else if (code >= 400 && code < 500 && code != 429) {
+                          // Помилка в налаштуваннях (токен, Chat ID, не натиснуто Start): повтор не допоможе
+                          ESP_LOGE("telegram", "Telegram відхилив повідомлення, код %d", code);
+                          id(tg_status).publish_state("Помилка " + std::to_string(code) + " " + lw_tail(id(tg_cur_chat)) + ": перевірте токен/Chat ID/Start у боті");
+                          if (id(tg_cur_ttl) > 0) {
+                            if (id(remind_pend_kind) == 1) id(remind_start_ts) = id(remind_pend_ts);
+                            else if (id(remind_pend_kind) == 2) id(remind_restore_ts) = id(remind_pend_ts);
+                            id(remind_pend_kind) = 0;
+                          }
+                        } else {
+                          ESP_LOGW("telegram", "Тимчасова помилка Telegram, код %d", code);
+                          id(tg_status).publish_state("Помилка " + std::to_string(code) + " " + lw_tail(id(tg_cur_chat)) + ", повторимо");
+                          if (code < 0) {
+                            // Немає відповіді: повідомлення могло дійти до Telegram. Перевіряємо зв'язок перед повтором
+                            id(tg_probe).execute();
+                          } else {
+                            id(tg_enqueue).execute();
+                          }
+                        }
+                on_error:
+                  then:
+                    - lambda: |-
+                        ESP_LOGW("telegram", "Не вдалося відправити повідомлення");
+                        id(tg_status).publish_state("Помилка відправки (див. лог), повторимо");
+                    - script.execute: tg_enqueue
+          else:
+            - script.execute: tg_enqueue
+      - delay: 1s   # пауза між повідомленнями (ліміти Telegram)
+
+  # Після помилки -1 (немає відповіді) повідомлення часто вже доставлене, тому повтор давав дублікати.
+  # Запитуємо легкий getMe: якщо Telegram відповідає - вважаємо повідомлення доставленим, якщо ні - ставимо в чергу.
+  - id: tg_probe
+    mode: single
+    then:
+      - http_request.get:
+          url: !lambda 'return "https://api.telegram.org/bot" + id(cfg_tg_token).state + "/getMe";'
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code == 200) {
+                    ESP_LOGW("telegram", "Відповіді на sendMessage не було, але Telegram доступний: вважаємо повідомлення доставленим");
+                    id(tg_status).publish_state("OK? " + lw_tail(id(tg_cur_chat)) + " (без відповіді, ймовірно доставлено, " + lw_time_now() + ")");
+                    if (id(tg_cur_ttl) > 0) {
+                      if (id(remind_pend_kind) == 1) id(remind_start_ts) = id(remind_pend_ts);
+                      else if (id(remind_pend_kind) == 2) id(remind_restore_ts) = id(remind_pend_ts);
+                      id(remind_pend_kind) = 0;
+                    }
+                  } else {
+                    id(tg_status).publish_state("Помилка " + std::to_string(response->status_code) + " " + lw_tail(id(tg_cur_chat)) + ", повторимо");
+                    id(tg_enqueue).execute();
+                  }
+          on_error:
+            then:
+              - script.execute: tg_enqueue
+
+  # Кладе поточне повідомлення в чергу на повторну відправку
+  - id: tg_enqueue
+    then:
+      - lambda: |-
+          if (id(tg_cur_ttl) > 0) {
+            ESP_LOGW("telegram", "Нагадування не відправлено, пропускаємо (воно застаріє)");
+            return;
+          }
+          if (id(tg_q_msg).size() >= 10) {
+            ESP_LOGW("telegram", "Черга переповнена, повідомлення відкинуто");
+            return;
+          }
+          std::string m = id(tg_cur_msg);
+          if (m.find("📵") == std::string::npos) {
+            m += "\n📵 <i>Відправлено із затримкою: не було зв'язку</i>";
+          }
+          id(tg_q_msg).push_back(m);
+          id(tg_q_chat).push_back(id(tg_cur_chat));
