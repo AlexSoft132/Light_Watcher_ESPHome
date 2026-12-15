@@ -45,6 +45,6 @@ ESP32-C3 (наприклад, C3 SuperMini) і ESP32-C6 (C6 SuperMini, Waveshare
 
 ## Подяка й ліцензія
 
-Ідея, схема й корпус: Станіслав, [Stanislav-developer/Light_Watcher](https://github.com/Stanislav-developer/Light_Watcher). Прошивка на ESPHome, налаштування з браузера, графіки відключень і сервер: Олексій Запорожець.
+Ідея, схема й корпус: Станіслав, [Stanislav-developer/Light_Watcher](https://github.com/Stanislav-developer/Light_Watcher). Прошивка на ESPHome, налаштування з браузера, графіки відключень і сервер: Олексій.
 
 Ліцензія MIT, див. [`LICENSE`](LICENSE).
