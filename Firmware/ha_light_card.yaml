@@ -7,6 +7,9 @@
 #   sensor.light_watcher_outage_count           - к-сть відключень
 #   sensor.light_watcher_last_outage            - час останнього відключення
 #   sensor.light_watcher_last_restore           - час останнього відновлення
+#   sensor.light_watcher_schedule_map           - графік відключень (96 символів: сьогодні й завтра по півгодини)
+#   sensor.light_watcher_next_planned_outage    - найближче відключення за графіком
+#   sensor.light_watcher_expected_restore       - коли за графіком має з'явитись світло
 
 type: vertical-stack
 cards:
@@ -59,6 +62,54 @@ cards:
         secondary: "{{ states(entity) }}"
         icon: mdi:clock-alert-outline
         icon_color: blue
+
+  # Найближче відключення та очікуване відновлення за графіком (якщо графік увімкнено на платі)
+  - type: horizontal-stack
+    cards:
+      - type: custom:mushroom-template-card
+        entity: sensor.light_watcher_next_planned_outage
+        fill_container: true
+        primary: Найближче відключення
+        secondary: "{{ states(entity) }}"
+        icon: mdi:calendar-clock
+        icon_color: red
+      - type: custom:mushroom-template-card
+        entity: sensor.light_watcher_expected_restore
+        fill_container: true
+        primary: Світло за графіком
+        secondary: "{{ states(entity) }}"
+        icon: mdi:flash-auto
+        icon_color: green
+
+  # Графік по годинах: сьогодні й завтра (завтра з'являється, коли оператор його опублікує).
+  # Дані беруться з сенсора Schedule Map: 96 символів по півгодини, 0 - світло є, 1 - відключення,
+  # 2 - можливе відключення, 3 - невідомо. Година, у якій зараз, виділена жирним.
+  - type: markdown
+    content: |-
+      {%- set m = states('sensor.light_watcher_schedule_map') -%}
+      {%- if m | length == 96 -%}
+      {%- for d in range(2) -%}
+      {%- if d == 0 or m[48:96] != '3' * 48 %}
+      **{{ 'Сьогодні' if d == 0 else 'Завтра' }}**
+      {% for half in range(2) %}
+      {%- set ns = namespace(h='|', r='|', a='|:-:' * 12 ~ '|') -%}
+      {%- for h in range(half * 12, half * 12 + 12) -%}
+      {%- set p = m[d * 48 + h * 2] ~ m[d * 48 + h * 2 + 1] -%}
+      {%- set s = '1' if '1' in p else ('2' if '2' in p else ('0' if '0' in p else '3')) -%}
+      {%- set cur = d == 0 and h == now().hour -%}
+      {%- set ns.h = ns.h ~ ('**' ~ '%02d' % h ~ '**' if cur else '%02d' % h) ~ '|' -%}
+      {%- set ns.r = ns.r ~ {'0': '🟩', '1': '🟥', '2': '🟨', '3': '⬜'}[s] ~ '|' -%}
+      {%- endfor %}
+      {{ ns.h }}
+      {{ ns.a }}
+      {{ ns.r }}
+      {% endfor -%}
+      {%- endif -%}
+      {%- endfor %}
+      🟩 світло є · 🟥 відключення · 🟨 можливе · ⬜ невідомо
+      {%- else -%}
+      Графік недоступний (на платі не вибрано регіон або ще не завантажено)
+      {%- endif -%}
 
 # ---------------------------------------------------------------------------
 # ВАРІАНТ 2 (за потреби): компактна "пігулка" (chip) для рядка зверху секції,
