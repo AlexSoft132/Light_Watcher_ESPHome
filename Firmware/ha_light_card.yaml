@@ -69,7 +69,7 @@ cards:
       - type: custom:mushroom-template-card
         entity: sensor.light_watcher_next_planned_outage
         fill_container: true
-        primary: Найближче відключення
+        primary: Наступне
         secondary: "{{ states(entity) }}"
         icon: mdi:calendar-clock
         icon_color: red
@@ -83,7 +83,7 @@ cards:
 
   # Графік по годинах: сьогодні й завтра (завтра з'являється, коли оператор його опублікує).
   # Дані беруться з сенсора Schedule Map: 96 символів по півгодини, 0 - світло є, 1 - відключення,
-  # 2 - можливе відключення, 3 - невідомо. Година, у якій зараз, виділена жирним.
+  # 2 - можливе відключення, 3 - невідомо. Година, у якій зараз, позначена значком ▶.
   - type: markdown
     content: |-
       {%- set m = states('sensor.light_watcher_schedule_map') -%}
@@ -97,7 +97,7 @@ cards:
       {%- set p = m[d * 48 + h * 2] ~ m[d * 48 + h * 2 + 1] -%}
       {%- set s = '1' if '1' in p else ('2' if '2' in p else ('0' if '0' in p else '3')) -%}
       {%- set cur = d == 0 and h == now().hour -%}
-      {%- set ns.h = ns.h ~ ('**' ~ '%02d' % h ~ '**' if cur else '%02d' % h) ~ '|' -%}
+      {%- set ns.h = ns.h ~ ('▶' ~ '%02d' % h if cur else '%02d' % h) ~ '|' -%}
       {%- set ns.r = ns.r ~ {'0': '🟩', '1': '🟥', '2': '🟨', '3': '⬜'}[s] ~ '|' -%}
       {%- endfor %}
       {{ ns.h }}
