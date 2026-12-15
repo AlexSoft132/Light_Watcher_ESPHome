@@ -36,7 +36,7 @@ ESP32-C3 (наприклад, C3 SuperMini) і ESP32-C6 (C6 SuperMini, Waveshare
 | Папка | Вміст |
 | :--- | :--- |
 | [`Firmware`](Firmware/) | прошивка на ESPHome для ESP32-C3 і ESP32-C6, приклад `secrets.yaml`, картка для Home Assistant |
-| [`Hardware`](Hardware/) | схема, файли Fusion 360 і STL двох версій корпусу (автор Станіслав) |
+| [`Hardware`](Hardware/) | схема, файли Fusion 360, STL двох версій корпусу та фото збірки (автор Станіслав) |
 | [`docs`](docs/) | знімки сторінки налаштувань плати |
 
 ## Питання
