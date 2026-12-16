@@ -897,20 +897,27 @@ script:
       - lambda: |-
           id(access_custom) = true;
           auto *wsb = web_server_base::global_web_server_base;
-          std::string u = id(cfg_web_user).state;
-          std::string p = id(cfg_web_pass).state;
-          if (wsb != nullptr && !u.empty() && p.length() >= 4) {
-            wsb->set_auth_username(u.c_str());
-            wsb->set_auth_password(p.c_str());
+          // ESPHome зберігає ВКАЗІВНИКИ на рядки логіна/пароля, а не їхні копії: рядки мають жити весь час роботи (static),
+          // інакше після виходу з цього блоку вказівник "висить" і пароль перестає збігатися. Нові значення кладемо лише якщо вони коректні.
+          static std::string web_u, web_p, ota_p, ap_p;
+          std::string tu = id(cfg_web_user).state;
+          std::string tp = id(cfg_web_pass).state;
+          if (wsb != nullptr && !tu.empty() && tp.length() >= 4) {
+            web_u = tu;
+            web_p = tp;
+            wsb->set_auth_username(web_u.c_str());
+            wsb->set_auth_password(web_p.c_str());
           }
-          std::string o = id(cfg_ota_pass).state;
-          if (o.length() >= 4) {
-            id(ota_main).set_auth_password(o.c_str());
+          std::string to = id(cfg_ota_pass).state;
+          if (to.length() >= 4) {
+            ota_p = to;
+            id(ota_main).set_auth_password(ota_p.c_str());
           }
-          std::string a = id(cfg_ap_pass).state;
-          if (a.length() >= 8 && wifi::global_wifi_component != nullptr) {
+          std::string ta = id(cfg_ap_pass).state;
+          if (ta.length() >= 8 && wifi::global_wifi_component != nullptr) {
+            ap_p = ta;
             wifi::WiFiAP ap = wifi::global_wifi_component->get_ap();
-            ap.set_password(a.c_str());
+            ap.set_password(ap_p.c_str());
             wifi::global_wifi_component->set_ap(ap);
           }
           id(cfg_status).publish_state("Доступ застосовано (" + lw_time_now() + ")");
