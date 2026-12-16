@@ -16,7 +16,7 @@
 substitutions:
   fleet_host: "api.light-watcher.pp.ua"   # сервер керування (реєстрація, статус, віддалені налаштування і оновлення); "off" - вимкнено
   fleet_chip: "c3"                      # c3 / s3 / c6: яку прошивку брати при оновленні з сервера
-  fw_version: "2026.12.15"               # версія цієї збірки (її бачить сервер); змінюйте при кожному випуску
+  fw_version: "2026.12.16"               # версія цієї збірки (її бачить сервер); змінюйте при кожному випуску
   name: light-watcher
   friendly_name: Light Watcher
   board: esp32-c3-devkitm-1   # плата: esp32-c3-devkitm-1 (C3), esp32-s3-devkitc-1 (S3), esp32-c6-devkitc-1 (C6)
@@ -42,13 +42,15 @@ esphome:
     - light_watcher.h
   on_boot:
     # Збережені налаштування зі сторінки (шестерня) застосовуємо ДО запуску веб-сервера
-    - priority: 210
+    # Пріоритет 300 (раніше 210): веб-сервер ESPHome береться за логін, пароль і порт при своєму запуску (~249),
+    # тож значення треба задати ДО нього, інакше після перезавантаження діяли б лише admin/admin і порт 8080 з цього файлу
+    - priority: 300
       then:
         - lambda: |-
             auto *wsb = web_server_base::global_web_server_base;
-            // Не налаштований пристрій відкриває сторінку на порту 80 (http://192.168.4.1 у режимі точки доступу)
+            // Не налаштований пристрій відкриває сторінку на порту 8080 (http://192.168.4.1:8080 у режимі точки доступу)
             bool configured = !id(cfg_tg_token).state.empty() && !id(cfg_tg_chat).state.empty();
-            int port = configured ? atoi(id(cfg_web_port).state.c_str()) : 80;
+            int port = configured ? atoi(id(cfg_web_port).state.c_str()) : 8080;
             if (wsb != nullptr && lw_port_ok(port)) {
               wsb->set_port((uint16_t) port);
             }
@@ -97,7 +99,7 @@ wifi:
     password: "setup12345"
 
 # captive_portal вимкнено навмисно: у режимі точки доступу (Light-Watcher-Setup) сторінку першого налаштування
-# віддає власний web_server (http://192.168.4.1). Автоматичного вікна не буде - відкрийте адресу вручну.
+# віддає власний web_server (http://192.168.4.1:8080). Автоматичного вікна не буде - відкрийте адресу вручну.
 
 # Часовий пояс України з автоматичним переходом на літній/зимовий час (= Europe/Kyiv)
 time:
@@ -1350,6 +1352,7 @@ script:
                     const std::string &k = id(fleet_cur_a);
                     return t == "restart" || (t == "set" && (k == "web_username" || k == "web_password" || k == "web_port" || k == "ap_password" || k == "ota_password"));
                 then:
+                  - lambda: 'if (id(fleet_cur_type) == "set") id(access_custom) = true;'   # зміна доступу з сервера теж має діяти після перезавантаження
                   - delay: 2s
                   - lambda: 'App.safe_reboot();'
             - if:
