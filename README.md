@@ -26,7 +26,7 @@ ESP32-C3 (наприклад, C3 SuperMini) і ESP32-C6 (C6 SuperMini, Waveshare
 
 1. Зберіть плату за схемою з папки [`Hardware`](Hardware/) і надрукуйте корпус.
 2. Завантажте прошивку для свого чипа з розділу «Прошивка» на <https://light-watcher.pp.ua> і прошийте плату з браузера Chrome або Edge через <https://web.esphome.io/>.
-3. Підключіться до Wi-Fi мережі `Light-Watcher-Setup` (пароль `setup12345`), відкрийте `http://192.168.4.1` і вкажіть свою Wi-Fi мережу та Telegram.
+3. Підключіться до Wi-Fi мережі `Light-Watcher-Setup` (пароль `setup12345`), відкрийте `http://192.168.4.1:8080` (логін `admin`, пароль `admin`) і вкажіть свою Wi-Fi мережу та Telegram.
 4. ID чату, групи чи каналу дізнайтесь у боті [@Light_Watcher_Outage_Charts_Bot](https://t.me/Light_Watcher_Outage_Charts_Bot) командою `/id`.
 
 Повна інструкція зі знімками екрана: <https://light-watcher.pp.ua>.
